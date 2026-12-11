@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""
+Network Traffic Analyzer
+------------------------
+Captures live packets (or reads a .pcap file) and reports:
+  * protocol distribution (TCP / UDP / ICMP / ARP / DNS / HTTP / HTTPS ...)
+  * top talkers (source IPs) and top destination ports
+  * bandwidth statistics (total bytes, packets/sec, avg packet size)
+  * DNS queries seen
+  * simple anomaly alerts (possible port scan, SYN flood)
+  * optional CSV export and bar chart
+
+Usage examples:
+  sudo python3 analyzer.py -i eth0 -c 500            # live capture, 500 packets
+  sudo python3 analyzer.py -t 30 --filter "tcp"      # live capture for 30 s
+  python3 analyzer.py -r sample.pcap --csv out.csv   # analyse a saved capture
+  python3 analyzer.py -r sample.pcap --chart         # show protocol chart
+
+Only capture traffic on networks you own or are authorised to monitor.
+"""
+import argparse
+import csv
+import sys
+import time
+from collections import Counter, defaultdict
+
+from scapy.all import (ARP, DNS, DNSQR, ICMP, IP, IPv6, TCP, UDP, rdpcap, sniff)
+
+PORT_NAMES = {80: "HTTP", 443: "HTTPS", 53: "DNS", 22: "SSH", 21: "FTP",
+              25: "SMTP", 110: "POP3", 143: "IMAP", 3389: "RDP", 123: "NTP"}
+
+PORT_SCAN_THRESHOLD = 15      # distinct ports from one source -> alert
+SYN_FLOOD_THRESHOLD = 100     # SYN packets from one source -> alert
+
+
+class TrafficAnalyzer:
+    def __init__(self):
+        self.packets = []                       # rows for CSV export
+        self.proto = Counter()
+        self.src_ips = Counter()
+        self.dst_ports = Counter()
+        self.bytes_by_src = Counter()
+        self.dns_queries = Counter()
+        self.ports_by_src = defaultdict(set)
+        self.syn_by_src = Counter()
+        self.total_bytes = 0
+        self.first_ts = None
+        self.last_ts = None
+
+    # ---------- packet handler ----------
+    def process(self, pkt):
+        ts = float(pkt.time)
+        self.first_ts = ts if self.first_ts is None else self.first_ts
+        self.last_ts = ts
+        size = len(pkt)
+        self.total_bytes += size
+
+        src = dst = sport = dport = None
+        proto = "OTHER"
+
+        if pkt.haslayer(ARP):
+            proto, src, dst = "ARP", pkt[ARP].psrc, pkt[ARP].pdst
+        elif pkt.haslayer(IP) or pkt.haslayer(IPv6):
+            ip = pkt[IP] if pkt.haslayer(IP) else pkt[IPv6]
+            src, dst = ip.src, ip.dst
+            if pkt.haslayer(TCP):
+                t = pkt[TCP]
+                sport, dport = t.sport, t.dport
+                proto = PORT_NAMES.get(dport, PORT_NAMES.get(sport, "TCP"))
+                if proto not in ("HTTP", "HTTPS", "SSH", "FTP", "SMTP",
+                                 "POP3", "IMAP", "RDP"):
+                    proto = "TCP"
+                if t.flags & 0x02 and not t.flags & 0x10:      # SYN, no ACK
+                    self.syn_by_src[src] += 1
+                    self.ports_by_src[src].add(dport)
+            elif pkt.haslayer(UDP):
+                u = pkt[UDP]
+                sport, dport = u.sport, u.dport
+                proto = "DNS" if 53 in (sport, dport) else PORT_NAMES.get(dport, "UDP")
+                if proto not in ("DNS", "NTP"):
+                    proto = "UDP"
+            elif pkt.haslayer(ICMP):
+                proto = "ICMP"
+
+        if pkt.haslayer(DNSQR) and pkt.haslayer(DNS) and pkt[DNS].qr == 0:
+            self.dns_queries[pkt[DNSQR].qname.decode(errors="ignore").rstrip(".")] += 1
+
+        self.proto[proto] += 1
+        if src:
+            self.src_ips[src] += 1
+            self.bytes_by_src[src] += size
+        if dport:
+            self.dst_ports[dport] += 1
+
+        self.packets.append([time.strftime("%H:%M:%S", time.localtime(ts)),
+                             src, dst, proto, sport, dport, size])
+
+    # ---------- anomaly detection ----------
+    def alerts(self):
+        out = []
+        for ip, ports in self.ports_by_src.items():
+            if len(ports) >= PORT_SCAN_THRESHOLD:
+                out.append(f"Possible PORT SCAN from {ip}: {len(ports)} distinct ports probed")
+        for ip, n in self.syn_by_src.items():
+            if n >= SYN_FLOOD_THRESHOLD:
+                out.append(f"Possible SYN FLOOD from {ip}: {n} SYN packets")
+        return out
+
+    # ---------- reporting ----------
+    def report(self, top=5):
+        n = len(self.packets)
+        if n == 0:
+            print("No packets captured.")
+            return
+        duration = max(self.last_ts - self.first_ts, 1e-6)
+        line = "=" * 56
+        print(f"\n{line}\n NETWORK TRAFFIC REPORT\n{line}")
+        print(f" Packets        : {n}")
+        print(f" Total data     : {self.total_bytes / 1024:.2f} KB")
+        print(f" Duration       : {duration:.2f} s")
+        print(f" Rate           : {n / duration:.1f} pkts/s, "
+              f"{self.total_bytes * 8 / duration / 1000:.1f} kbit/s")
+        print(f" Avg packet size: {self.total_bytes / n:.0f} bytes")
+
+        print("\n Protocol distribution")
+        for p, c in self.proto.most_common():
+            print(f"   {p:<8}{c:>7}  {c / n * 100:5.1f}%  " + "#" * int(c / n * 30))
+
+        print(f"\n Top {top} talkers (source IP)")
+        for ip, c in self.src_ips.most_common(top):
+            print(f"   {ip:<40}{c:>6} pkts  {self.bytes_by_src[ip] / 1024:8.1f} KB")
+
+        print(f"\n Top {top} destination ports")
+        for port, c in self.dst_ports.most_common(top):
+            print(f"   {port:<6}{PORT_NAMES.get(port, ''):<8}{c:>6} pkts")
+
+        if self.dns_queries:
+            print(f"\n Top {top} DNS queries")
+            for q, c in self.dns_queries.most_common(top):
+                print(f"   {q:<45}{c:>4}")
+
+        alerts = self.alerts()
+        print("\n Alerts")
+        print("\n".join(f"   [!] {a}" for a in alerts) if alerts else "   None detected")
+        print(line)
+
+    def export_csv(self, path):
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["time", "src", "dst", "protocol", "sport", "dport", "bytes"])
+            w.writerows(self.packets)
+        print(f"CSV saved to {path}")
+
+    def chart(self):
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            print("Install matplotlib to use --chart"); return
+        labels, values = zip(*self.proto.most_common())
+        plt.bar(labels, values, color="#13A89E")
+        plt.title("Protocol distribution"); plt.ylabel("Packets")
+        plt.tight_layout(); plt.show()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Network Traffic Analyzer")
+    ap.add_argument("-i", "--interface", help="network interface (default: auto)")
+    ap.add_argument("-r", "--read", help="analyse a .pcap file instead of live capture")
+    ap.add_argument("-c", "--count", type=int, default=0, help="stop after N packets")
+    ap.add_argument("-t", "--timeout", type=int, default=None, help="stop after N seconds")
+    ap.add_argument("--filter", default=None, help='BPF filter, e.g. "tcp port 80"')
+    ap.add_argument("--csv", help="export packet log to CSV")
+    ap.add_argument("--chart", action="store_true", help="show protocol bar chart")
+    ap.add_argument("--top", type=int, default=5, help="rows in top-N lists")
+    a = ap.parse_args()
+
+    an = TrafficAnalyzer()
+    try:
+        if a.read:
+            for pkt in rdpcap(a.read):
+                an.process(pkt)
+        else:
+            print("Capturing... press Ctrl+C to stop")
+            sniff(iface=a.interface, prn=an.process, store=False,
+                  count=a.count, timeout=a.timeout, filter=a.filter)
+    except PermissionError:
+        sys.exit("Permission denied: run with sudo/Administrator for live capture.")
+    except KeyboardInterrupt:
+        pass
+
+    an.report(a.top)
+    if a.csv:
+        an.export_csv(a.csv)
+    if a.chart:
+        an.chart()
+
+
+if __name__ == "__main__":
+    main()
